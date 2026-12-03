@@ -7,7 +7,10 @@ UNA MANO
   Puño cerrado                 -> Escritorio (Win+D). Luego, con la palma abierta, DOBLA un dedo
                                   para traer esa ventana (pulgar = 1ª ... meñique = 5ª).
   1 dedo (índice)              -> Abre Claude
-  2 dedos (índice + medio)     -> Abre WhatsApp
+  2 dedos (índice + medio)     -> Abre WhatsApp y entra en MODO WHATSAPP:
+                                    1 dedo = chat siguiente, 2 dedos = chat anterior,
+                                    pulgar arriba = entrar al chat a escribir (los gestos se apagan),
+                                    pulgar abajo = salir del chat y volver a elegir, puño = salir del modo
   3 dedos                      -> Abre Brave. Si hay varias ventanas de Brave, sale un menú
                                   y DOBLAS un dedo para elegir cuál.
   4 dedos (sin pulgar)         -> Escritorio remoto (servidor)
@@ -25,7 +28,8 @@ MODO CARPETAS (después de los 7 dedos; se sale con el puño)
      7 Imágenes, 8 Música, 9 Vídeos, 10 Este equipo
   Paso 2 - moverse dentro de la carpeta:
      1 dedo -> bajar   2 dedos -> subir   Pulgar arriba -> abrir carpeta o archivo
-     "L" (pulgar + índice) -> carpeta anterior   3 dedos -> volver al menú de lugares
+     "L" (pulgar + índice) o 4 dedos -> carpeta anterior
+     3 dedos o palma abierta -> volver al menú de lugares
 
 CARA
   Guiño con un ojo   -> Minimiza la ventana        Guiño con el otro -> Recorte de pantalla
@@ -56,11 +60,13 @@ TIEMPO_SOSTENER_SELECCION = 0.4
 TIEMPO_SOSTENER_CARA = 0.8
 ESPERA_ENTRE_ACCIONES = 1.2
 DURACION_SELECCION = 7.0      # segundos para elegir ventana después de palma / puño / Brave
+DURACION_CHAT = 600.0         # mientras escribes en un chat, los gestos esperan (10 min)
 DURACION_MODO_CARPETAS = 30.0 # se sale solo si no haces nada en este tiempo
 REPETIR_CARPETAS = 0.6        # en modo carpetas, si sostienes el gesto se repite
 USAR_CARA = True
 
-UMBRAL_EXTENDIDO = 1.05
+UMBRAL_EXTENDIDO = 1.0
+UMBRAL_ANULAR = 0.95        # el anular casi nunca se estira del todo
 UMBRAL_GUINO, UMBRAL_OJO_ABIERTO = 0.55, 0.35
 UMBRAL_BOCA, UMBRAL_LENGUA = 0.55, 0.4
 
@@ -330,8 +336,9 @@ def distancia(a, b):
 def dedos(lm):
     """[pulgar, índice, medio, anular, meñique] -> True si está estirado."""
     pulgar = distancia(lm[4], lm[17]) > distancia(lm[3], lm[17]) * 1.1
-    otros = [distancia(lm[t], lm[0]) > distancia(lm[p], lm[0]) * UMBRAL_EXTENDIDO
-             for t, p in ((8, 6), (12, 10), (16, 14), (20, 18))]
+    umbrales = (UMBRAL_EXTENDIDO, UMBRAL_EXTENDIDO, UMBRAL_ANULAR, UMBRAL_EXTENDIDO)
+    otros = [distancia(lm[t], lm[0]) > distancia(lm[p], lm[0]) * u
+             for (t, p), u in zip(((8, 6), (12, 10), (16, 14), (20, 18)), umbrales)]
     return [pulgar] + otros
 
 
@@ -345,6 +352,8 @@ def gesto_una_mano(lm):
         return "PAUSA"
     if p and not (i or m or a or me) and lm[4].y < lm[3].y < lm[2].y:
         return "PULGAR"
+    if p and not (i or m or a or me) and lm[4].y > lm[3].y > lm[2].y:
+        return "PULGAR_ABAJO"
     if p and i and not (m or a or me):
         return "L"
     if i and m and a and me and not p:
@@ -398,6 +407,7 @@ class Aviso:
 
     def __init__(self):
         self.lineas, self.hasta, self.visible = [], 0.0, False
+        self.veo = None   # gesto que se está viendo (se muestra en los modos)
         ancho, alto = pyautogui.size()
         self.pos = (ancho - 560, alto - 300)
         self.alto_pantalla = alto
@@ -412,9 +422,10 @@ class Aviso:
                 cv2.destroyWindow(self.NOMBRE)
                 self.visible = False
             return
-        img = np.zeros((40 + 32 * len(self.lineas), 540, 3), np.uint8)
+        lineas = self.lineas + ([f"Veo: {self.veo or '-'}"] if self.veo is not None else [])
+        img = np.zeros((40 + 32 * len(lineas), 540, 3), np.uint8)
         img[:] = (40, 30, 20)
-        for n, texto in enumerate(self.lineas):
+        for n, texto in enumerate(lineas):
             cv2.putText(img, texto[:44], (14, 34 + 32 * n), cv2.FONT_HERSHEY_SIMPLEX,
                         0.7, (0, 230, 255) if n == 0 else (255, 255, 255), 2)
         cv2.imshow(self.NOMBRE, img)
@@ -430,10 +441,17 @@ class Disparador:
     def __init__(self, sostener, repetir=None):
         self.sostener, self.repetir = sostener, repetir
         self.gesto, self.desde, self.ultimo = None, 0.0, None
+        self.bloqueado = False
+
+    def bloquear(self, gesto):
+        """El gesto que tienes ahora no cuenta hasta que lo cambies."""
+        self.gesto, self.desde, self.ultimo, self.bloqueado = gesto, time.time(), time.time(), True
 
     def listo(self, gesto, ahora):
         if gesto != self.gesto:
-            self.gesto, self.desde, self.ultimo = gesto, ahora, None
+            self.gesto, self.desde, self.ultimo, self.bloqueado = gesto, ahora, None, False
+            return False
+        if self.bloqueado:
             return False
         if gesto is None or ahora - self.desde < self.sostener:
             return False
@@ -456,6 +474,7 @@ class Asistente:
         self.d_sel = Disparador(TIEMPO_SOSTENER_SELECCION)
         self.d_carp = Disparador(TIEMPO_SOSTENER, REPETIR_CARPETAS)
         self.d_num = Disparador(TIEMPO_SOSTENER_NUMERO)
+        self._ultima_mano = None
         self.d_cara = Disparador(TIEMPO_SOSTENER_CARA)
 
     # ---- utilidades
@@ -494,7 +513,9 @@ class Asistente:
         elif g == "UNO":
             self.decir("Abriendo Claude"); abrir("Claude")
         elif g == "DOS":
-            self.decir("Abriendo WhatsApp"); abrir("WhatsApp")
+            log("-> WhatsApp - MODO WHATSAPP"); abrir("WhatsApp")
+            self.modo = "WHATSAPP"
+            self.wa_lista()
         elif g == "TRES":
             sesiones = ventanas("Brave")
             if len(sesiones) > 1:
@@ -525,7 +546,7 @@ class Asistente:
         self.sub = "LUGAR"
         self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
         # el número que tienes en la mano ahora mismo no cuenta hasta que lo cambies
-        self.d_num.gesto, self.d_num.desde, self.d_num.ultimo = numero_actual, time.time(), time.time()
+        self.d_num.bloquear(numero_actual)
         lineas = ["CARPETAS - muestra el numero:"]
         lineas += [f"{n + 1}. {nombre}" for n, (nombre, _) in enumerate(LUGARES)]
         lineas += ["Puno = salir"]
@@ -551,13 +572,41 @@ class Asistente:
         self.aviso.mostrar([f"{numero}. {nombre}", "1 dedo bajar | 2 subir",
                             "Pulgar arriba abrir | L atras", "3 dedos lugares | Puno salir"], 4)
 
+    # ---- modo WhatsApp
+    def wa_lista(self):
+        self.sub = "LISTA"
+        self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
+        self.d_carp.bloquear("DOS")   # el 2 con que abriste no cuenta
+        self.aviso.mostrar(["WHATSAPP - elegir chat", "1 dedo: chat siguiente", "2 dedos: chat anterior",
+                            "Pulgar arriba: escribir", "Puno: salir"], DURACION_MODO_CARPETAS)
+
+    def accion_whatsapp(self, g):
+        if self.sub == "LISTA":
+            if g == "UNO":
+                pyautogui.hotkey("ctrl", "tab")
+            elif g == "DOS":
+                pyautogui.hotkey("ctrl", "shift", "tab")
+            elif g == "PULGAR":
+                self.sub = "CHAT"
+                self.modo_hasta = time.time() + DURACION_CHAT
+                self.aviso.mostrar(["Escribe normal.", "Pulgar abajo = volver a los chats"], 3)
+                return
+            elif g == "PUNO":
+                self.salir_modo("Sali de MODO WHATSAPP")
+                return
+            self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
+        elif self.sub == "CHAT" and g == "PULGAR_ABAJO":
+            self.wa_lista()
+            self.d_carp.bloquear("PULGAR_ABAJO")
+
     def accion_carpetas(self, g):
-        teclas = {"UNO": ("down",), "DOS": ("up",), "PULGAR": ("enter",), "L": ("alt", "left")}
+        teclas = {"UNO": ("down",), "DOS": ("up",), "PULGAR": ("enter",), "L": ("alt", "left"),
+                  "CUATRO": ("alt", "left")}
         if g == "PUNO":
             self.sub = None
             self.salir_modo("Sali de MODO CARPETAS")
-        elif g == "TRES":
-            self.menu_lugares(3)
+        elif g in ("TRES", "PALMA"):
+            self.menu_lugares(contar_dedos([self._ultima_mano]) if self._ultima_mano else 3)
         elif g in teclas:
             pyautogui.hotkey(*teclas[g])
             self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
@@ -598,6 +647,18 @@ class Asistente:
             elif self.d_sel.listo(n, ahora) and n is not None:
                 self.elegir(n)
                 self.ultimo = ahora
+            return g_mano
+
+        self._ultima_mano = una
+        self.aviso.veo = (g_mano or "-") if self.modo in ("CARPETAS", "WHATSAPP") and self.sub != "CHAT" else None
+
+        if self.modo == "WHATSAPP":
+            if self.sub == "CHAT":
+                # escribiendo: solo cuenta el pulgar abajo, sostenido 1 segundo
+                if self.d_carp.listo(g_mano if g_mano == "PULGAR_ABAJO" else None, ahora):
+                    self.accion_whatsapp(g_mano)
+            elif self.d_carp.listo(g_mano, ahora):
+                self.accion_whatsapp(g_mano)
             return g_mano
 
         if self.modo == "CARPETAS":
