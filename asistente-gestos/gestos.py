@@ -32,6 +32,8 @@ Teclas en la ventana de cámara (modo normal):  Q salir,  P pausa,  C cara on/of
 """
 
 import ctypes
+import json
+from ctypes import wintypes
 import os
 import subprocess
 import sys
@@ -42,7 +44,6 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import pyautogui
-import pygetwindow as gw
 
 # ----------------------------- configuración -----------------------------
 CAMARA = 0
@@ -60,20 +61,23 @@ UMBRAL_GUINO, UMBRAL_OJO_ABIERTO = 0.55, 0.35
 UMBRAL_BOCA, UMBRAL_LENGUA = 0.55, 0.4
 
 LOCAL = os.environ.get("LOCALAPPDATA", "")
+# nombre: (programas .exe que lo identifican, texto que debe tener el título o None,
+#          texto que debe tener la ruta del .exe o None, formas de abrirlo si no está abierto)
+# Formas: "inicio:Nombre" = como sale en el menú Inicio (no toma apps instaladas desde el navegador),
+#         "app:ID" = app de la Microsoft Store, o la ruta de un .exe.
 PROGRAMAS = {
-    # nombre: (forma de encontrar su ventana, cómo abrirlo)
-    "Claude":   ("Claude", [os.path.join(LOCAL, "AnthropicClaude", "claude.exe"),
-                            "menu:Claude"]),
-    "WhatsApp": ("WhatsApp", ["app:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "menu:WhatsApp"]),
-    "Brave":    (" - Brave", [os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-                              "menu:Brave"]),
-    "Outlook":  ("Outlook", ["app:Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
-                             "menu:Outlook"]),
-    "Explorador": (None, ["explorer.exe"]),
-    "SSMS":     ("Microsoft SQL Server Management Studio",
-                 [r"C:\Program Files\Microsoft SQL Server Management Studio 21\Release\Common7\IDE\SSMS.exe",
-                  "menu:SQL Server Management Studio"]),
-    "Escritorio remoto": ("Conexión a Escritorio remoto", ["mstsc.exe"]),
+    "Claude":     (("claude.exe",), None, None, ["inicio:Claude"]),
+    "WhatsApp":   (("whatsapp",), None, None,
+                   ["app:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "inicio:WhatsApp"]),
+    "Brave":      (("brave.exe",), "Brave", None,
+                   [os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")]),
+    "Outlook":    (("olk.exe", "outlook.exe"), None, None,
+                   ["app:Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", "inicio:Outlook"]),
+    "Explorador": ((), None, None, ["explorer.exe"]),
+    "SSMS":       (("ssms.exe",), None, None,
+                   [r"C:\Program Files\Microsoft SQL Server Management Studio 21\Release\Common7\IDE\SSMS.exe",
+                    "inicio:SQL Server Management Studio"]),
+    "Escritorio remoto": (("mstsc.exe",), None, None, ["mstsc.exe"]),
 }
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
@@ -101,51 +105,161 @@ def log(*texto):
 
 
 # ------------------------------- ventanas --------------------------------
-IGNORAR = ("Program Manager", "Asistente", "Configuración", "Settings", "Microsoft Text Input Application")
+# Las ventanas se reconocen por el PROGRAMA que las abrió (brave.exe, claude.exe...), no por el título.
+user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+dwmapi = ctypes.windll.dwmapi
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+IGNORAR_TITULOS = ("Program Manager", "Asistente", "Microsoft Text Input Application")
+IGNORAR_EXES = ("textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe",
+                "startmenuexperiencehost.exe", "lockapp.exe")
 
 
-def ventanas(filtro=None):
-    """Ventanas visibles, de la más reciente a la más antigua."""
+class Ventana:
+    def __init__(self, hwnd, title, ruta):
+        self.hwnd, self.title, self.ruta = hwnd, title, ruta
+        self.exe = os.path.basename(ruta).lower()
+
+    def __repr__(self):
+        return f"{self.title} [{self.exe}]"
+
+
+def _ruta_proceso(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not h:
+        return ""
+    buf, tam = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+    ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(tam))
+    kernel32.CloseHandle(h)
+    return buf.value if ok else ""
+
+
+def _ruta_real(hwnd, ruta):
+    """Las apps de la Store salen como ApplicationFrameHost: buscamos el programa de adentro."""
+    if not ruta.lower().endswith("applicationframehost.exe"):
+        return ruta
+    encontrada = []
+
+    def hijo(h, _):
+        r = _ruta_proceso(h)
+        if r and not r.lower().endswith("applicationframehost.exe"):
+            encontrada.append(r)
+            return False
+        return True
+    user32.EnumChildWindows(hwnd, ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(hijo), 0)
+    return encontrada[0] if encontrada else ruta
+
+
+def ventanas_abiertas():
+    """Ventanas normales visibles, de la más reciente a la más antigua."""
     lista = []
-    for w in gw.getAllWindows():
-        t = (w.title or "").strip()
-        if not t or any(i in t for i in IGNORAR) or w.width < 120 or w.height < 80:
-            continue
-        if not getattr(w, "visible", True):
-            continue
-        if filtro and filtro not in t:
-            continue
-        lista.append(w)
+
+    def cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):   # 4 = tiene dueño
+            return True
+        if user32.GetWindowLongW(hwnd, -20) & 0x80:                       # ventana de herramientas
+            return True
+        oculta = ctypes.c_int(0)
+        dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(oculta), 4)   # escondida por Windows
+        if oculta.value:
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if not n:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        titulo = buf.value.strip()
+        if any(i in titulo for i in IGNORAR_TITULOS):
+            return True
+        ruta = _ruta_real(hwnd, _ruta_proceso(hwnd))
+        v = Ventana(hwnd, titulo, ruta)
+        if v.exe in IGNORAR_EXES:
+            return True
+        lista.append(v)
+        return True
+
+    user32.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(cb), 0)
     return lista
 
 
-def activar(w):
+def ventanas(nombre=None):
+    """Todas las ventanas, o solo las del programa indicado (clave de PROGRAMAS)."""
+    lista = ventanas_abiertas()
+    if not nombre:
+        return lista
+    exes, titulo, ruta, _ = PROGRAMAS[nombre]
+    if not exes:
+        return []
+    res = [v for v in lista if any(e in v.exe for e in exes)
+           and (not ruta or ruta.lower() in v.ruta.lower())]
+    if titulo:
+        con_titulo = [v for v in res if titulo in v.title]
+        res = con_titulo or res
+    return res
+
+
+def activar(v):
     try:
-        if w.isMinimized:
-            w.restore()
-        pyautogui.press("alt")  # truco para que Windows deje traer la ventana al frente
-        w.activate()
+        if user32.IsIconic(v.hwnd):
+            user32.ShowWindow(v.hwnd, 9)        # restaurar
+        pyautogui.press("alt")                  # truco para que Windows deje traer la ventana al frente
+        user32.SetForegroundWindow(v.hwnd)
     except Exception as e:  # noqa: BLE001
-        log("No pude activar la ventana:", w.title, e)
+        log("No pude activar la ventana:", v, e)
+
+
+_APPS_INICIO = None
+
+
+def apps_inicio():
+    """Apps del menú Inicio (nombre e identificador), leídas una vez."""
+    global _APPS_INICIO
+    if _APPS_INICIO is None:
+        try:
+            salida = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+                capture_output=True, text=True, timeout=20, creationflags=0x08000000).stdout
+            datos = json.loads(salida) if salida.strip() else []
+            _APPS_INICIO = datos if isinstance(datos, list) else [datos]
+        except Exception as e:  # noqa: BLE001
+            log("No pude leer el menú Inicio:", e)
+            _APPS_INICIO = []
+    return _APPS_INICIO
+
+
+def abrir_desde_inicio(nombre):
+    navegador = ("_crx_", "Brave", "Chrome", "Edge", "msedge")
+    candidatas = [a for a in apps_inicio()
+                  if nombre.lower() in str(a.get("Name", "")).lower()
+                  and not any(n.lower() in str(a.get("AppID", "")).lower() for n in navegador)]
+    if not candidatas:
+        return False
+    candidatas.sort(key=lambda a: (a["Name"].lower() != nombre.lower(), len(a["Name"])))
+    subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + candidatas[0]["AppID"]])
+    return True
 
 
 def abrir(nombre):
-    filtro, formas = PROGRAMAS[nombre]
-    if filtro:
-        abiertas = ventanas(filtro)
-        if abiertas:
-            activar(abiertas[0])
-            return
-    for forma in formas:
+    """Si el programa ya está abierto, trae su ventana; si no, lo abre."""
+    abiertas = ventanas(nombre)
+    if abiertas:
+        activar(abiertas[0])
+        return
+    for forma in PROGRAMAS[nombre][3]:
         try:
             if forma.startswith("app:"):
                 subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + forma[4:]])
-            elif forma.startswith("menu:"):
-                pyautogui.press("win")
-                time.sleep(0.6)
-                pyautogui.write(forma[5:], interval=0.03)
-                time.sleep(0.8)
-                pyautogui.press("enter")
+            elif forma.startswith("inicio:"):
+                if not abrir_desde_inicio(forma[7:]):
+                    continue
             elif os.path.exists(forma) or not os.path.isabs(forma):
                 subprocess.Popen([forma])
             else:
@@ -154,6 +268,12 @@ def abrir(nombre):
         except OSError:
             continue
     log("No encontré cómo abrir", nombre)
+
+
+def diagnostico():
+    """python gestos.py --ventanas : muestra cada ventana abierta con su programa."""
+    for v in ventanas_abiertas():
+        print(f"{v.exe:<28} {v.title[:60]:<62} {v.ruta}")
 
 
 # ---------------------------- lectura de manos ----------------------------
@@ -319,7 +439,7 @@ class Asistente:
         elif g == "DOS":
             self.decir("Abriendo WhatsApp"); abrir("WhatsApp")
         elif g == "TRES":
-            sesiones = ventanas(" - Brave")
+            sesiones = ventanas("Brave")
             if len(sesiones) > 1:
                 self.abrir_menu(sesiones, "Brave")
             else:
@@ -519,4 +639,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--ventanas" in sys.argv:
+        diagnostico()
+    else:
+        main()
