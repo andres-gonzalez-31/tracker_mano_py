@@ -20,8 +20,12 @@ DOS MANOS (se cuentan los dedos de las dos)
   10 dedos (dos palmas)        -> Abre SQL Server Management Studio (base de datos)
 
 MODO CARPETAS (después de los 7 dedos; se sale con el puño)
-  1 dedo  -> bajar      2 dedos -> subir      Pulgar arriba -> abrir
-  Pulgar + índice ("L") -> volver a la carpeta anterior      3 dedos -> cambiar de panel (Tab)
+  Paso 1 - elegir lugar con los dedos (1 a 10, sale el menú en pantalla):
+     1 Inicio, 2 Galería, 3 OneDrive, 4 Escritorio, 5 Descargas, 6 Documentos,
+     7 Imágenes, 8 Música, 9 Vídeos, 10 Este equipo
+  Paso 2 - moverse dentro de la carpeta:
+     1 dedo -> bajar   2 dedos -> subir   Pulgar arriba -> abrir carpeta o archivo
+     "L" (pulgar + índice) -> carpeta anterior   3 dedos -> volver al menú de lugares
 
 CARA
   Guiño con un ojo   -> Minimiza la ventana        Guiño con el otro -> Recorte de pantalla
@@ -73,12 +77,27 @@ PROGRAMAS = {
                    [os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")]),
     "Outlook":    (("olk.exe", "outlook.exe"), None, None,
                    ["app:Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", "inicio:Outlook"]),
-    "Explorador": ((), None, None, ["explorer.exe"]),
+    "Explorador": (("explorer.exe",), None, None, ["explorer.exe"]),
     "SSMS":       (("ssms.exe",), None, None,
                    [r"C:\Program Files\Microsoft SQL Server Management Studio 21\Release\Common7\IDE\SSMS.exe",
                     "inicio:SQL Server Management Studio"]),
     "Escritorio remoto": (("mstsc.exe",), None, None, ["mstsc.exe"]),
 }
+
+# Lugares del modo carpetas, en orden: el número de dedos elige el lugar.
+LUGARES = [
+    ("Inicio",      "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"),
+    ("Galeria",     "shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"),
+    ("OneDrive",    os.environ.get("OneDriveCommercial") or os.environ.get("OneDrive") or "shell:OneDrive"),
+    ("Escritorio",  "shell:Desktop"),
+    ("Descargas",   "shell:Downloads"),
+    ("Documentos",  "shell:Personal"),
+    ("Imagenes",    "shell:My Pictures"),
+    ("Musica",      "shell:My Music"),
+    ("Videos",      "shell:My Video"),
+    ("Este equipo", "shell:MyComputerFolder"),
+]
+TIEMPO_SOSTENER_NUMERO = 0.8
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 MODELOS = {
@@ -216,6 +235,33 @@ def activar(v):
         log("No pude activar la ventana:", v, e)
 
 
+def pegar_texto(texto):
+    """Copia texto al portapapeles de Windows (sirve con tildes y rutas largas)."""
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    datos = ctypes.create_unicode_buffer(texto)
+    tam = ctypes.sizeof(datos)
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.1)
+    else:
+        return
+    try:
+        user32.EmptyClipboard()
+        h = kernel32.GlobalAlloc(0x0002, tam)
+        p = kernel32.GlobalLock(h)
+        ctypes.memmove(p, datos, tam)
+        kernel32.GlobalUnlock(h)
+        user32.SetClipboardData(13, h)   # 13 = texto Unicode
+    finally:
+        user32.CloseClipboard()
+
+
 _APPS_INICIO = None
 
 
@@ -320,6 +366,13 @@ def dedo_doblado(lm):
     return None
 
 
+def contar_dedos(manos):
+    """Total de dedos estirados (0 = puño con una mano). None si no hay manos."""
+    if not manos:
+        return None
+    return sum(sum(dedos(lm)) for lm in manos)
+
+
 def gesto_dos_manos(lista):
     total = sum(sum(dedos(lm)) for lm in lista)
     return {6: "SEIS", 7: "SIETE", 10: "DIEZ"}.get(total)
@@ -347,6 +400,7 @@ class Aviso:
         self.lineas, self.hasta, self.visible = [], 0.0, False
         ancho, alto = pyautogui.size()
         self.pos = (ancho - 560, alto - 300)
+        self.alto_pantalla = alto
 
     def mostrar(self, lineas, segundos=1.5):
         self.lineas = lineas if isinstance(lineas, list) else [lineas]
@@ -364,9 +418,10 @@ class Aviso:
             cv2.putText(img, texto[:44], (14, 34 + 32 * n), cv2.FONT_HERSHEY_SIMPLEX,
                         0.7, (0, 230, 255) if n == 0 else (255, 255, 255), 2)
         cv2.imshow(self.NOMBRE, img)
-        if not self.visible:
+        if not self.visible or getattr(self, "_alto", 0) != img.shape[0]:
             cv2.setWindowProperty(self.NOMBRE, cv2.WND_PROP_TOPMOST, 1)
-            cv2.moveWindow(self.NOMBRE, *self.pos)
+            cv2.moveWindow(self.NOMBRE, self.pos[0], self.alto_pantalla - img.shape[0] - 90)
+            self._alto = img.shape[0]
             self.visible = True
 
 
@@ -392,6 +447,7 @@ class Asistente:
     def __init__(self):
         self.activo = True
         self.modo = None            # None | "TASKVIEW" | "MENU" | "CARPETAS"
+        self.sub = None             # en CARPETAS: "LUGAR" (elegir lugar) | "NAVEGAR"
         self.modo_hasta = 0.0
         self.menu = []              # ventanas para elegir en modo MENU
         self.ultimo = 0.0
@@ -399,6 +455,7 @@ class Asistente:
         self.d_mano = Disparador(TIEMPO_SOSTENER)
         self.d_sel = Disparador(TIEMPO_SOSTENER_SELECCION)
         self.d_carp = Disparador(TIEMPO_SOSTENER, REPETIR_CARPETAS)
+        self.d_num = Disparador(TIEMPO_SOSTENER_NUMERO)
         self.d_cara = Disparador(TIEMPO_SOSTENER_CARA)
 
     # ---- utilidades
@@ -416,7 +473,7 @@ class Asistente:
     def salir_modo(self, texto=None):
         if self.modo == "TASKVIEW":
             pyautogui.press("esc")
-        self.modo, self.menu = None, []
+        self.modo, self.menu, self.sub = None, [], None
         if texto:
             self.decir(texto)
         else:
@@ -451,10 +508,9 @@ class Asistente:
         elif g == "SEIS":
             self.decir("Abriendo correo"); abrir("Outlook")
         elif g == "SIETE":
-            self.decir("Explorador - MODO CARPETAS"); abrir("Explorador")
-            self.modo, self.modo_hasta = "CARPETAS", time.time() + DURACION_MODO_CARPETAS
-            self.aviso.mostrar(["MODO CARPETAS", "1 dedo bajar | 2 subir", "Pulgar arriba abrir",
-                                "L volver | 3 panel | Puno salir"], 4)
+            log("-> Explorador - MODO CARPETAS"); abrir("Explorador")
+            self.modo = "CARPETAS"
+            self.menu_lugares(7)
         elif g == "DIEZ":
             self.decir("Abriendo SQL Server"); abrir("SSMS")
         elif g == "GUINO_A":
@@ -464,11 +520,44 @@ class Asistente:
         elif g == "BOCA":
             self.decir("Cerrar pestana"); pyautogui.hotkey("ctrl", "w")
 
+    def menu_lugares(self, numero_actual):
+        """Paso 1 del modo carpetas: muestra los lugares numerados."""
+        self.sub = "LUGAR"
+        self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
+        # el número que tienes en la mano ahora mismo no cuenta hasta que lo cambies
+        self.d_num.gesto, self.d_num.desde, self.d_num.ultimo = numero_actual, time.time(), time.time()
+        lineas = ["CARPETAS - muestra el numero:"]
+        lineas += [f"{n + 1}. {nombre}" for n, (nombre, _) in enumerate(LUGARES)]
+        lineas += ["Puno = salir"]
+        self.aviso.mostrar(lineas, DURACION_MODO_CARPETAS)
+
+    def ir_a_lugar(self, numero):
+        nombre, ruta = LUGARES[numero - 1]
+        abiertas = ventanas("Explorador")
+        if abiertas:
+            activar(abiertas[0])
+            time.sleep(0.3)
+        else:
+            abrir("Explorador")
+            time.sleep(1.5)
+        pegar_texto(ruta)
+        pyautogui.hotkey("ctrl", "l")
+        time.sleep(0.2)
+        pyautogui.hotkey("ctrl", "v")
+        pyautogui.press("enter")
+        self.sub = "NAVEGAR"
+        self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
+        self.d_carp.gesto, self.d_carp.ultimo = None, None
+        self.aviso.mostrar([f"{numero}. {nombre}", "1 dedo bajar | 2 subir",
+                            "Pulgar arriba abrir | L atras", "3 dedos lugares | Puno salir"], 4)
+
     def accion_carpetas(self, g):
-        teclas = {"UNO": ("down",), "DOS": ("up",), "PULGAR": ("enter",),
-                  "L": ("alt", "left"), "TRES": ("tab",)}
+        teclas = {"UNO": ("down",), "DOS": ("up",), "PULGAR": ("enter",), "L": ("alt", "left")}
         if g == "PUNO":
-            self.salir_modo("Salí de MODO CARPETAS")
+            self.sub = None
+            self.salir_modo("Sali de MODO CARPETAS")
+        elif g == "TRES":
+            self.menu_lugares(3)
         elif g in teclas:
             pyautogui.hotkey(*teclas[g])
             self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
@@ -512,7 +601,15 @@ class Asistente:
             return g_mano
 
         if self.modo == "CARPETAS":
-            if self.d_carp.listo(g_mano, ahora):
+            if self.sub == "LUGAR":
+                numero = contar_dedos(manos)
+                if self.d_num.listo(numero, ahora):
+                    if numero == 0:
+                        self.sub = None
+                        self.salir_modo("Sali de MODO CARPETAS")
+                    elif 1 <= numero <= len(LUGARES):
+                        self.ir_a_lugar(numero)
+            elif self.d_carp.listo(g_mano, ahora):
                 self.accion_carpetas(g_mano)
             return g_mano
 

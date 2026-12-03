@@ -30,6 +30,10 @@ En segundo plano escribe lo que hace en `asistente.log`.
 | Guiño con un ojo / con el otro | Minimizar / recorte de pantalla |
 | Boca bien abierta o lengua afuera | Cerrar pestaña |
 
-**Modo carpetas:** 1 dedo bajar, 2 dedos subir, pulgar arriba abrir, "L" (pulgar + índice) carpeta anterior, 3 dedos cambiar de panel, puño salir.
+**Modo carpetas (7 dedos):**
+1. Sale un menú; muestra el número del lugar: 1 Inicio, 2 Galería, 3 OneDrive, 4 Escritorio, 5 Descargas, 6 Documentos, 7 Imágenes, 8 Música, 9 Vídeos, 10 Este equipo.
+2. Dentro de la carpeta: 1 dedo bajar, 2 dedos subir, pulgar arriba abrir, "L" (pulgar + índice) carpeta anterior, 3 dedos volver al menú de lugares, puño salir.
 
-Para cambiar programas o acciones edita `PROGRAMAS` y `accion_mano` en `gestos.py`.
+Si un programa ya está abierto, el asistente trae esa ventana en vez de abrir otra. `VER_VENTANAS.bat` muestra cada ventana con su programa.
+
+Para cambiar programas, lugares o acciones edita `PROGRAMAS`, `LUGARES` y `accion_mano` en `gestos.py`.
