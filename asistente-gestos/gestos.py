@@ -2,17 +2,15 @@
 Asistente de gestos con la cámara (Windows) - versión 3.
 
 UNA MANO
-  Palma abierta (5)            -> Vista de ventanas (Win+Tab). Luego DOBLA un dedo para elegir:
-                                  pulgar = 1ª ventana, índice = 2ª, medio = 3ª, anular = 4ª, meñique = 5ª.
-  Puño cerrado                 -> Escritorio (Win+D). Luego, con la palma abierta, DOBLA un dedo
-                                  para traer esa ventana (pulgar = 1ª ... meñique = 5ª).
+  Palma abierta (5)            -> Vista de ventanas (Win+Tab). Luego muestra el NÚMERO de la ventana.
+  Puño cerrado                 -> Escritorio (Win+D) + menú numerado: muestra el número para traerla.
   1 dedo (índice)              -> Abre Claude
   2 dedos (índice + medio)     -> Abre WhatsApp y entra en MODO WHATSAPP:
                                     1 dedo = chat siguiente, 2 dedos = chat anterior,
                                     pulgar arriba = entrar al chat a escribir (los gestos se apagan),
                                     pulgar abajo = salir del chat y volver a elegir, puño = salir del modo
-  3 dedos                      -> Abre Brave. Si hay varias ventanas de Brave, sale un menú
-                                  y DOBLAS un dedo para elegir cuál.
+  3 dedos                      -> Abre Brave y entra en MODO BRAVE: muestra el número de la pestaña
+                                  (Ctrl+1..9). Si hay varias ventanas de Brave, primero un menú numerado.
   4 dedos (sin pulgar)         -> Escritorio remoto (servidor)
   Pulgar arriba                -> Ventana anterior (Alt+Tab)
   Pulgar + meñique ("llamada") -> Pausa / reanuda el asistente
@@ -475,6 +473,7 @@ class Asistente:
         self.d_carp = Disparador(TIEMPO_SOSTENER, REPETIR_CARPETAS)
         self.d_num = Disparador(TIEMPO_SOSTENER_NUMERO)
         self._ultima_mano = None
+        self.despues = None
         self.d_cara = Disparador(TIEMPO_SOSTENER_CARA)
 
     # ---- utilidades
@@ -482,12 +481,22 @@ class Asistente:
         log("->", texto)
         self.aviso.mostrar(texto, seg)
 
-    def abrir_menu(self, lista, titulo):
-        self.menu = lista[:5]
+    def abrir_menu(self, lista, titulo, numero_actual, despues=None):
+        """Menú de ventanas: se elige mostrando el número con los dedos (puño = cancelar)."""
+        self.menu, self.despues = lista[:9], despues
         self.modo, self.modo_hasta = "MENU", time.time() + DURACION_SELECCION
-        lineas = [titulo + " - dobla un dedo:"]
-        lineas += [f"{DEDOS[n]}: {w.title}" for n, w in enumerate(self.menu)]
+        self.d_num.bloquear(numero_actual)
+        lineas = [titulo + " - muestra el numero:"]
+        lineas += [f"{n + 1}. {w.title}" for n, w in enumerate(self.menu)]
+        lineas += ["Puno = cancelar"]
         self.aviso.mostrar(lineas, DURACION_SELECCION)
+
+    def modo_brave(self, numero_actual):
+        """Pestañas de Brave: el número de dedos es la pestaña (Ctrl+1 ... Ctrl+9)."""
+        self.modo, self.modo_hasta = "BRAVE", time.time() + DURACION_MODO_CARPETAS
+        self.d_num.bloquear(numero_actual)
+        self.aviso.mostrar(["BRAVE - pestanas", "Muestra el numero de la pestana",
+                            "(9 = la ultima) | Puno = salir"], DURACION_MODO_CARPETAS)
 
     def salir_modo(self, texto=None):
         if self.modo == "TASKVIEW":
@@ -503,13 +512,14 @@ class Asistente:
         if g == "PALMA":
             pyautogui.hotkey("win", "tab")
             self.modo, self.modo_hasta = "TASKVIEW", time.time() + DURACION_SELECCION
-            self.aviso.mostrar(["Vista de ventanas", "Dobla un dedo: pulgar=1 ... menique=5",
-                                "Puno = cancelar"], DURACION_SELECCION)
+            self.d_num.bloquear(5)
+            self.aviso.mostrar(["Vista de ventanas", "Muestra el numero de la ventana",
+                                "(cambia de gesto primero) | Puno = cancelar"], DURACION_SELECCION)
         elif g == "PUNO":
             lista = ventanas()
             pyautogui.hotkey("win", "d")
             if lista:
-                self.abrir_menu(lista, "Escritorio")
+                self.abrir_menu(lista, "Escritorio", 0)
         elif g == "UNO":
             self.decir("Abriendo Claude"); abrir("Claude")
         elif g == "DOS":
@@ -519,9 +529,10 @@ class Asistente:
         elif g == "TRES":
             sesiones = ventanas("Brave")
             if len(sesiones) > 1:
-                self.abrir_menu(sesiones, "Brave")
+                self.abrir_menu(sesiones, "Ventanas de Brave", 3, despues="BRAVE")
             else:
-                self.decir("Abriendo Brave"); abrir("Brave")
+                log("-> Brave"); abrir("Brave")
+                self.modo_brave(3)
         elif g == "CUATRO":
             self.decir("Escritorio remoto"); abrir("Escritorio remoto")
         elif g == "PULGAR":
@@ -587,6 +598,7 @@ class Asistente:
             elif g == "DOS":
                 pyautogui.hotkey("ctrl", "shift", "tab")
             elif g == "PULGAR":
+                pyautogui.press("enter")            # abre el chat marcado y deja listo para escribir
                 self.sub = "CHAT"
                 self.modo_hasta = time.time() + DURACION_CHAT
                 self.aviso.mostrar(["Escribe normal.", "Pulgar abajo = volver a los chats"], 3)
@@ -611,17 +623,24 @@ class Asistente:
             pyautogui.hotkey(*teclas[g])
             self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
 
-    def elegir(self, n):
+    def elegir(self, numero):
         if self.modo == "TASKVIEW":
-            pyautogui.press("right", presses=n, interval=0.08)
+            pyautogui.press("right", presses=numero - 1, interval=0.08)
             pyautogui.press("enter")
             self.modo = None
-            self.decir(f"Ventana {n + 1}")
-        elif self.modo == "MENU" and n < len(self.menu):
-            w = self.menu[n]
+            self.decir(f"Ventana {numero}")
+        elif self.modo == "MENU" and numero <= len(self.menu):
+            w = self.menu[numero - 1]
+            despues = self.despues
             self.modo, self.menu = None, []
             activar(w)
-            self.decir(w.title)
+            if despues == "BRAVE":
+                self.modo_brave(numero)
+            else:
+                self.decir(w.title)
+        elif self.modo == "BRAVE" and 1 <= numero <= 9:
+            pyautogui.hotkey("ctrl", str(numero))
+            self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
 
     # ---- ciclo principal
     def procesar(self, manos, cara_g, ahora):
@@ -639,14 +658,16 @@ class Asistente:
             self.d_mano.listo(g_mano, ahora)
             return g_mano
 
-        # Selección de ventana: palma con UN dedo doblado
-        if self.modo in ("TASKVIEW", "MENU") and una:
-            n = dedo_doblado(una)
-            if g_mano == "PUNO" and self.d_mano.listo("PUNO", ahora):
-                self.salir_modo("Cancelado")
-            elif self.d_sel.listo(n, ahora) and n is not None:
-                self.elegir(n)
-                self.ultimo = ahora
+        # Menús de ventanas y pestañas de Brave: se elige mostrando el número
+        if self.modo in ("TASKVIEW", "MENU", "BRAVE"):
+            numero = contar_dedos(manos)
+            self.aviso.veo = "-" if numero is None else str(numero)
+            if self.d_num.listo(numero, ahora):
+                if numero == 0:
+                    self.salir_modo("Sali de BRAVE" if self.modo == "BRAVE" else "Cancelado")
+                elif numero:
+                    self.elegir(numero)
+                    self.ultimo = ahora
             return g_mano
 
         self._ultima_mano = una
