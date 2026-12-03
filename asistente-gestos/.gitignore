@@ -1,3 +1,5 @@
 .venv/
 *.task
 __pycache__/
+asistente.pid
+asistente.log

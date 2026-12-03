@@ -1,27 +1,37 @@
 """
-Asistente de gestos con la cámara (Windows) - versión 2.
+Asistente de gestos con la cámara (Windows) - versión 3.
 
-MANOS
-  Palma abierta (5 dedos)            -> Win + Tab        (ver todas las ventanas)
-  Puño cerrado                       -> Win + D          (mostrar escritorio / volver)
-  1 dedo (índice)                    -> Ctrl + Tab       (pestaña siguiente)
-  2 dedos (índice + medio)           -> Ctrl+Shift+Tab   (pestaña anterior)
-  3 dedos (índice+medio+anular, o
-           pulgar+índice+medio)      -> Abre Teams
-  4 dedos (sin pulgar)               -> Abre SQL Server Management Studio
-  Pulgar arriba                      -> Alt + Tab        (ventana anterior)
-  Pulgar + meñique ("llamada")       -> Pausa / reanuda el asistente
-  Las DOS manos con la palma abierta -> Abre WhatsApp
+UNA MANO
+  Palma abierta (5)            -> Vista de ventanas (Win+Tab). Luego DOBLA un dedo para elegir:
+                                  pulgar = 1ª ventana, índice = 2ª, medio = 3ª, anular = 4ª, meñique = 5ª.
+  Puño cerrado                 -> Escritorio (Win+D). Luego, con la palma abierta, DOBLA un dedo
+                                  para traer esa ventana (pulgar = 1ª ... meñique = 5ª).
+  1 dedo (índice)              -> Abre Claude
+  2 dedos (índice + medio)     -> Abre WhatsApp
+  3 dedos                      -> Abre Brave. Si hay varias ventanas de Brave, sale un menú
+                                  y DOBLAS un dedo para elegir cuál.
+  4 dedos (sin pulgar)         -> Escritorio remoto (servidor)
+  Pulgar arriba                -> Ventana anterior (Alt+Tab)
+  Pulgar + meñique ("llamada") -> Pausa / reanuda el asistente
+
+DOS MANOS (se cuentan los dedos de las dos)
+  6 dedos                      -> Abre el correo (Outlook)
+  7 dedos                      -> Abre el Explorador de archivos y entra en MODO CARPETAS
+  10 dedos (dos palmas)        -> Abre SQL Server Management Studio (base de datos)
+
+MODO CARPETAS (después de los 7 dedos; se sale con el puño)
+  1 dedo  -> bajar      2 dedos -> subir      Pulgar arriba -> abrir
+  Pulgar + índice ("L") -> volver a la carpeta anterior      3 dedos -> cambiar de panel (Tab)
 
 CARA
-  Guiño con un ojo (sostenido)       -> Minimiza la ventana (Win + Abajo)
-  Guiño con el otro ojo              -> Recorte de pantalla (Win + Shift + S)
-  Boca bien abierta o lengua afuera  -> Cierra la pestaña (Ctrl + W)
+  Guiño con un ojo   -> Minimiza la ventana        Guiño con el otro -> Recorte de pantalla
+  Boca bien abierta o lengua afuera -> Cierra la pestaña (Ctrl+W)
 
-Para cambiar qué hace cada gesto, edita el diccionario ACCIONES más abajo.
-Teclas en la ventana de la cámara:  Q = salir,  P = pausar/reanudar,  C = activar/desactivar cara.
+Modo segundo plano:  pythonw gestos.py --fondo   (sin ventana de cámara; solo avisos pequeños)
+Teclas en la ventana de cámara (modo normal):  Q salir,  P pausa,  C cara on/off.
 """
 
+import ctypes
 import os
 import subprocess
 import sys
@@ -30,249 +40,482 @@ import urllib.request
 
 import cv2
 import mediapipe as mp
+import numpy as np
 import pyautogui
+import pygetwindow as gw
 
 # ----------------------------- configuración -----------------------------
-CAMARA = 0                  # 0 = cámara principal; prueba 1 si tienes otra
-TIEMPO_SOSTENER = 0.6       # segundos que hay que sostener un gesto de mano
-TIEMPO_SOSTENER_CARA = 0.8  # los gestos de cara piden un poco más (para no confundir un parpadeo)
-ESPERA_ENTRE_ACCIONES = 1.5
+CAMARA = 0
+TIEMPO_SOSTENER = 0.6         # segundos que hay que sostener un gesto
+TIEMPO_SOSTENER_SELECCION = 0.4
+TIEMPO_SOSTENER_CARA = 0.8
+ESPERA_ENTRE_ACCIONES = 1.2
+DURACION_SELECCION = 7.0      # segundos para elegir ventana después de palma / puño / Brave
+DURACION_MODO_CARPETAS = 30.0 # se sale solo si no haces nada en este tiempo
+REPETIR_CARPETAS = 0.6        # en modo carpetas, si sostienes el gesto se repite
 USAR_CARA = True
 
-UMBRAL_EXTENDIDO = 1.0      # baja a 0.95 si le cuesta ver dedos estirados; sube a 1.1 si ve dedos de más
-UMBRAL_GUINO = 0.55         # qué tan cerrado debe estar el ojo del guiño
-UMBRAL_OJO_ABIERTO = 0.35   # el otro ojo debe estar abierto
-UMBRAL_BOCA = 0.55          # qué tan abierta debe estar la boca
-UMBRAL_LENGUA = 0.4
+UMBRAL_EXTENDIDO = 1.05
+UMBRAL_GUINO, UMBRAL_OJO_ABIERTO = 0.55, 0.35
+UMBRAL_BOCA, UMBRAL_LENGUA = 0.55, 0.4
 
-SSMS = r"C:\Program Files\Microsoft SQL Server Management Studio 21\Release\Common7\IDE\SSMS.exe"
+LOCAL = os.environ.get("LOCALAPPDATA", "")
+PROGRAMAS = {
+    # nombre: (forma de encontrar su ventana, cómo abrirlo)
+    "Claude":   ("Claude", [os.path.join(LOCAL, "AnthropicClaude", "claude.exe"),
+                            "menu:Claude"]),
+    "WhatsApp": ("WhatsApp", ["app:5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "menu:WhatsApp"]),
+    "Brave":    (" - Brave", [os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                              "menu:Brave"]),
+    "Outlook":  ("Outlook", ["app:Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
+                             "menu:Outlook"]),
+    "Explorador": (None, ["explorer.exe"]),
+    "SSMS":     ("Microsoft SQL Server Management Studio",
+                 [r"C:\Program Files\Microsoft SQL Server Management Studio 21\Release\Common7\IDE\SSMS.exe",
+                  "menu:SQL Server Management Studio"]),
+    "Escritorio remoto": ("Conexión a Escritorio remoto", ["mstsc.exe"]),
+}
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 MODELOS = {
-    "mano": ("hand_landmarker.task",
-             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
-             "hand_landmarker/float16/1/hand_landmarker.task"),
-    "cara": ("face_landmarker.task",
-             "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
-             "face_landmarker/float16/1/face_landmarker.task"),
+    "mano": ("hand_landmarker.task", "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+                                     "hand_landmarker/float16/1/hand_landmarker.task"),
+    "cara": ("face_landmarker.task", "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+                                     "face_landmarker/float16/1/face_landmarker.task"),
 }
+ARCHIVO_PID = os.path.join(CARPETA, "asistente.pid")
+ARCHIVO_LOG = os.path.join(CARPETA, "asistente.log")
+FONDO = "--fondo" in sys.argv
+DEDOS = ["Pulgar", "Indice", "Medio", "Anular", "Menique"]
 
 pyautogui.FAILSAFE = False
 
 
-# ------------------------------- acciones --------------------------------
-def abrir_app_store(app_id, respaldo=None):
-    """Abre una app de la Microsoft Store por su identificador (como Teams o WhatsApp)."""
-    try:
-        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
-    except OSError:
-        if respaldo:
-            os.startfile(respaldo)
-
-
-def abrir_teams():
-    abrir_app_store("MSTeams_8wekyb3d8bbwe!MSTeams", "msteams:")
-
-
-def abrir_whatsapp():
-    abrir_app_store("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "whatsapp:")
-
-
-def abrir_ssms():
-    if os.path.exists(SSMS):
-        subprocess.Popen([SSMS])
+def log(*texto):
+    linea = time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(t) for t in texto)
+    if FONDO:
+        with open(ARCHIVO_LOG, "a", encoding="utf-8") as f:
+            f.write(linea + "\n")
     else:
-        print("No encontré SSMS en:", SSMS)
+        print(linea)
 
 
-ACCIONES = {
-    # gesto:         (texto que se muestra,           acción)
-    "PALMA":         ("Ver ventanas (Win+Tab)",        lambda: pyautogui.hotkey("win", "tab")),
-    "PUNO":          ("Escritorio (Win+D)",            lambda: pyautogui.hotkey("win", "d")),
-    "UNO":           ("Pestaña siguiente",             lambda: pyautogui.hotkey("ctrl", "tab")),
-    "DOS":           ("Pestaña anterior",              lambda: pyautogui.hotkey("ctrl", "shift", "tab")),
-    "TRES":          ("Abrir Teams",                   abrir_teams),
-    "CUATRO":        ("Abrir SQL Server (SSMS)",       abrir_ssms),
-    "PULGAR":        ("Ventana anterior (Alt+Tab)",    lambda: pyautogui.hotkey("alt", "tab")),
-    "DOS_PALMAS":    ("Abrir WhatsApp",                abrir_whatsapp),
-    "GUINO_A":       ("Minimizar ventana",             lambda: pyautogui.hotkey("win", "down")),
-    "GUINO_B":       ("Recorte de pantalla",           lambda: pyautogui.hotkey("win", "shift", "s")),
-    "BOCA":          ("Cerrar pestaña (Ctrl+W)",       lambda: pyautogui.hotkey("ctrl", "w")),
-}
+# ------------------------------- ventanas --------------------------------
+IGNORAR = ("Program Manager", "Asistente", "Configuración", "Settings", "Microsoft Text Input Application")
 
 
-# --------------------------- lectura de la mano ---------------------------
+def ventanas(filtro=None):
+    """Ventanas visibles, de la más reciente a la más antigua."""
+    lista = []
+    for w in gw.getAllWindows():
+        t = (w.title or "").strip()
+        if not t or any(i in t for i in IGNORAR) or w.width < 120 or w.height < 80:
+            continue
+        if not getattr(w, "visible", True):
+            continue
+        if filtro and filtro not in t:
+            continue
+        lista.append(w)
+    return lista
+
+
+def activar(w):
+    try:
+        if w.isMinimized:
+            w.restore()
+        pyautogui.press("alt")  # truco para que Windows deje traer la ventana al frente
+        w.activate()
+    except Exception as e:  # noqa: BLE001
+        log("No pude activar la ventana:", w.title, e)
+
+
+def abrir(nombre):
+    filtro, formas = PROGRAMAS[nombre]
+    if filtro:
+        abiertas = ventanas(filtro)
+        if abiertas:
+            activar(abiertas[0])
+            return
+    for forma in formas:
+        try:
+            if forma.startswith("app:"):
+                subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + forma[4:]])
+            elif forma.startswith("menu:"):
+                pyautogui.press("win")
+                time.sleep(0.6)
+                pyautogui.write(forma[5:], interval=0.03)
+                time.sleep(0.8)
+                pyautogui.press("enter")
+            elif os.path.exists(forma) or not os.path.isabs(forma):
+                subprocess.Popen([forma])
+            else:
+                continue
+            return
+        except OSError:
+            continue
+    log("No encontré cómo abrir", nombre)
+
+
+# ---------------------------- lectura de manos ----------------------------
 def distancia(a, b):
     return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
 
-def dedos_levantados(lm):
-    """[pulgar, índice, medio, anular, meñique]: True si el dedo está estirado."""
-    # Pulgar: la punta (4) se aleja de la base del meñique (17) más que su articulación (3)
+def dedos(lm):
+    """[pulgar, índice, medio, anular, meñique] -> True si está estirado."""
     pulgar = distancia(lm[4], lm[17]) > distancia(lm[3], lm[17]) * 1.1
-    # Demás dedos: la punta está más lejos de la muñeca (0) que la articulación media
-    otros = [distancia(lm[t], lm[0]) > distancia(lm[p], lm[0]) * UMBRAL_EXTENDIDO * 1.05
+    otros = [distancia(lm[t], lm[0]) > distancia(lm[p], lm[0]) * UMBRAL_EXTENDIDO
              for t, p in ((8, 6), (12, 10), (16, 14), (20, 18))]
     return [pulgar] + otros
 
 
-def clasificar_mano(lm):
-    p, i, m, a, me = dedos_levantados(lm)
-    if all([p, i, m, a, me]):
+def gesto_una_mano(lm):
+    p, i, m, a, me = d = dedos(lm)
+    if all(d):
         return "PALMA"
-    if not any([p, i, m, a, me]):
+    if not any(d):
         return "PUNO"
-    if p and me and not any([i, m, a]):
+    if p and me and not (i or m or a):
         return "PAUSA"
-    if p and not any([i, m, a, me]) and lm[4].y < lm[3].y < lm[2].y:
+    if p and not (i or m or a or me) and lm[4].y < lm[3].y < lm[2].y:
         return "PULGAR"
+    if p and i and not (m or a or me):
+        return "L"
     if i and m and a and me and not p:
         return "CUATRO"
     if (i and m and a and not me) or (p and i and m and not a and not me):
         return "TRES"
-    if i and m and not a and not me:
+    if i and m and not (a or me):
         return "DOS"
-    if i and not m and not a and not me:
+    if i and not (m or a or me):
         return "UNO"
     return None
 
 
-def clasificar_manos(lista):
-    gestos = [clasificar_mano(lm) for lm in lista]
-    if len(gestos) == 2:
-        if gestos[0] == "PALMA" and gestos[1] == "PALMA":
-            return "DOS_PALMAS"
-        return None  # con dos manos solo cuenta el gesto de dos palmas
-    return gestos[0] if gestos else None
+def dedo_doblado(lm):
+    """Si hay exactamente un dedo doblado y los otros 4 estirados, devuelve su número (0-4)."""
+    d = dedos(lm)
+    if d.count(False) == 1:
+        return d.index(False)
+    return None
 
 
-# --------------------------- lectura de la cara ---------------------------
-def clasificar_cara(blend):
+def gesto_dos_manos(lista):
+    total = sum(sum(dedos(lm)) for lm in lista)
+    return {6: "SEIS", 7: "SIETE", 10: "DIEZ"}.get(total)
+
+
+# ----------------------------- lectura de cara -----------------------------
+def gesto_cara(blend):
     s = {b.category_name: b.score for b in blend}
-    ojo_izq, ojo_der = s.get("eyeBlinkLeft", 0), s.get("eyeBlinkRight", 0)
+    izq, der = s.get("eyeBlinkLeft", 0), s.get("eyeBlinkRight", 0)
     if s.get("tongueOut", 0) > UMBRAL_LENGUA or s.get("jawOpen", 0) > UMBRAL_BOCA:
         return "BOCA"
-    if ojo_izq > UMBRAL_GUINO and ojo_der < UMBRAL_OJO_ABIERTO:
+    if izq > UMBRAL_GUINO and der < UMBRAL_OJO_ABIERTO:
         return "GUINO_A"
-    if ojo_der > UMBRAL_GUINO and ojo_izq < UMBRAL_OJO_ABIERTO:
+    if der > UMBRAL_GUINO and izq < UMBRAL_OJO_ABIERTO:
         return "GUINO_B"
     return None
 
 
-# --------------------------------- main ----------------------------------
-def ruta_modelo(clave):
-    nombre, url = MODELOS[clave]
-    ruta = os.path.join(CARPETA, nombre)
-    if not os.path.exists(ruta):
-        print(f"Descargando el modelo de {clave} (solo la primera vez)...")
-        urllib.request.urlretrieve(url, ruta)
-    return ruta
+# ------------------------------ aviso en pantalla ------------------------------
+class Aviso:
+    """Ventanita siempre encima con mensajes y menús (sirve también en segundo plano)."""
+    NOMBRE = "Asistente"
+
+    def __init__(self):
+        self.lineas, self.hasta, self.visible = [], 0.0, False
+        ancho, alto = pyautogui.size()
+        self.pos = (ancho - 560, alto - 300)
+
+    def mostrar(self, lineas, segundos=1.5):
+        self.lineas = lineas if isinstance(lineas, list) else [lineas]
+        self.hasta = time.time() + segundos
+
+    def dibujar(self):
+        if time.time() > self.hasta:
+            if self.visible:
+                cv2.destroyWindow(self.NOMBRE)
+                self.visible = False
+            return
+        img = np.zeros((40 + 32 * len(self.lineas), 540, 3), np.uint8)
+        img[:] = (40, 30, 20)
+        for n, texto in enumerate(self.lineas):
+            cv2.putText(img, texto[:44], (14, 34 + 32 * n), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, (0, 230, 255) if n == 0 else (255, 255, 255), 2)
+        cv2.imshow(self.NOMBRE, img)
+        if not self.visible:
+            cv2.setWindowProperty(self.NOMBRE, cv2.WND_PROP_TOPMOST, 1)
+            cv2.moveWindow(self.NOMBRE, *self.pos)
+            self.visible = True
 
 
+# --------------------------------- lógica ---------------------------------
 class Disparador:
-    """Ejecuta un gesto solo si se sostiene un tiempo, y una sola vez por gesto."""
-
-    def __init__(self, sostener):
-        self.sostener = sostener
-        self.gesto, self.desde, self.hecho = None, 0.0, False
+    def __init__(self, sostener, repetir=None):
+        self.sostener, self.repetir = sostener, repetir
+        self.gesto, self.desde, self.ultimo = None, 0.0, None
 
     def listo(self, gesto, ahora):
         if gesto != self.gesto:
-            self.gesto, self.desde, self.hecho = gesto, ahora, False
-        if gesto and not self.hecho and ahora - self.desde >= self.sostener:
-            self.hecho = True
+            self.gesto, self.desde, self.ultimo = gesto, ahora, None
+            return False
+        if gesto is None or ahora - self.desde < self.sostener:
+            return False
+        if self.ultimo is None or (self.repetir and ahora - self.ultimo >= self.repetir):
+            self.ultimo = ahora
             return True
         return False
 
 
-def main():
-    vision = mp.tasks.vision
-    base = mp.tasks.BaseOptions
-    modo = vision.RunningMode.VIDEO
+class Asistente:
+    def __init__(self):
+        self.activo = True
+        self.modo = None            # None | "TASKVIEW" | "MENU" | "CARPETAS"
+        self.modo_hasta = 0.0
+        self.menu = []              # ventanas para elegir en modo MENU
+        self.ultimo = 0.0
+        self.aviso = Aviso()
+        self.d_mano = Disparador(TIEMPO_SOSTENER)
+        self.d_sel = Disparador(TIEMPO_SOSTENER_SELECCION)
+        self.d_carp = Disparador(TIEMPO_SOSTENER, REPETIR_CARPETAS)
+        self.d_cara = Disparador(TIEMPO_SOSTENER_CARA)
 
-    manos = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
-        base_options=base(model_asset_path=ruta_modelo("mano")),
-        running_mode=modo, num_hands=2,
+    # ---- utilidades
+    def decir(self, texto, seg=1.5):
+        log("->", texto)
+        self.aviso.mostrar(texto, seg)
+
+    def abrir_menu(self, lista, titulo):
+        self.menu = lista[:5]
+        self.modo, self.modo_hasta = "MENU", time.time() + DURACION_SELECCION
+        lineas = [titulo + " - dobla un dedo:"]
+        lineas += [f"{DEDOS[n]}: {w.title}" for n, w in enumerate(self.menu)]
+        self.aviso.mostrar(lineas, DURACION_SELECCION)
+
+    def salir_modo(self, texto=None):
+        if self.modo == "TASKVIEW":
+            pyautogui.press("esc")
+        self.modo, self.menu = None, []
+        if texto:
+            self.decir(texto)
+        else:
+            self.aviso.hasta = 0
+
+    # ---- acciones de una mano
+    def accion_mano(self, g):
+        if g == "PALMA":
+            pyautogui.hotkey("win", "tab")
+            self.modo, self.modo_hasta = "TASKVIEW", time.time() + DURACION_SELECCION
+            self.aviso.mostrar(["Vista de ventanas", "Dobla un dedo: pulgar=1 ... menique=5",
+                                "Puno = cancelar"], DURACION_SELECCION)
+        elif g == "PUNO":
+            lista = ventanas()
+            pyautogui.hotkey("win", "d")
+            if lista:
+                self.abrir_menu(lista, "Escritorio")
+        elif g == "UNO":
+            self.decir("Abriendo Claude"); abrir("Claude")
+        elif g == "DOS":
+            self.decir("Abriendo WhatsApp"); abrir("WhatsApp")
+        elif g == "TRES":
+            sesiones = ventanas(" - Brave")
+            if len(sesiones) > 1:
+                self.abrir_menu(sesiones, "Brave")
+            else:
+                self.decir("Abriendo Brave"); abrir("Brave")
+        elif g == "CUATRO":
+            self.decir("Escritorio remoto"); abrir("Escritorio remoto")
+        elif g == "PULGAR":
+            self.decir("Ventana anterior"); pyautogui.hotkey("alt", "tab")
+        elif g == "SEIS":
+            self.decir("Abriendo correo"); abrir("Outlook")
+        elif g == "SIETE":
+            self.decir("Explorador - MODO CARPETAS"); abrir("Explorador")
+            self.modo, self.modo_hasta = "CARPETAS", time.time() + DURACION_MODO_CARPETAS
+            self.aviso.mostrar(["MODO CARPETAS", "1 dedo bajar | 2 subir", "Pulgar arriba abrir",
+                                "L volver | 3 panel | Puno salir"], 4)
+        elif g == "DIEZ":
+            self.decir("Abriendo SQL Server"); abrir("SSMS")
+        elif g == "GUINO_A":
+            self.decir("Minimizar"); pyautogui.hotkey("win", "down")
+        elif g == "GUINO_B":
+            self.decir("Recorte de pantalla"); pyautogui.hotkey("win", "shift", "s")
+        elif g == "BOCA":
+            self.decir("Cerrar pestana"); pyautogui.hotkey("ctrl", "w")
+
+    def accion_carpetas(self, g):
+        teclas = {"UNO": ("down",), "DOS": ("up",), "PULGAR": ("enter",),
+                  "L": ("alt", "left"), "TRES": ("tab",)}
+        if g == "PUNO":
+            self.salir_modo("Salí de MODO CARPETAS")
+        elif g in teclas:
+            pyautogui.hotkey(*teclas[g])
+            self.modo_hasta = time.time() + DURACION_MODO_CARPETAS
+
+    def elegir(self, n):
+        if self.modo == "TASKVIEW":
+            pyautogui.press("right", presses=n, interval=0.08)
+            pyautogui.press("enter")
+            self.modo = None
+            self.decir(f"Ventana {n + 1}")
+        elif self.modo == "MENU" and n < len(self.menu):
+            w = self.menu[n]
+            self.modo, self.menu = None, []
+            activar(w)
+            self.decir(w.title)
+
+    # ---- ciclo principal
+    def procesar(self, manos, cara_g, ahora):
+        if self.modo and ahora > self.modo_hasta:
+            self.salir_modo()
+
+        una = manos[0] if len(manos) == 1 else None
+        g_mano = gesto_una_mano(una) if una else (gesto_dos_manos(manos) if len(manos) == 2 else None)
+
+        if g_mano == "PAUSA" and self.d_mano.listo(g_mano, ahora):
+            self.activo = not self.activo
+            self.salir_modo("ACTIVO" if self.activo else "EN PAUSA")
+            return g_mano
+        if not self.activo:
+            self.d_mano.listo(g_mano, ahora)
+            return g_mano
+
+        # Selección de ventana: palma con UN dedo doblado
+        if self.modo in ("TASKVIEW", "MENU") and una:
+            n = dedo_doblado(una)
+            if g_mano == "PUNO" and self.d_mano.listo("PUNO", ahora):
+                self.salir_modo("Cancelado")
+            elif self.d_sel.listo(n, ahora) and n is not None:
+                self.elegir(n)
+                self.ultimo = ahora
+            return g_mano
+
+        if self.modo == "CARPETAS":
+            if self.d_carp.listo(g_mano, ahora):
+                self.accion_carpetas(g_mano)
+            return g_mano
+
+        if ahora - self.ultimo >= ESPERA_ENTRE_ACCIONES:
+            for g, disp in ((g_mano, self.d_mano), (cara_g, self.d_cara)):
+                if disp.listo(g, ahora) and g:
+                    self.accion_mano(g)
+                    self.ultimo = ahora
+                    break
+        else:
+            self.d_mano.listo(g_mano, ahora)
+            self.d_cara.listo(cara_g, ahora)
+        return g_mano
+
+
+# --------------------------------- inicio ---------------------------------
+def ruta_modelo(clave):
+    nombre, url = MODELOS[clave]
+    ruta = os.path.join(CARPETA, nombre)
+    if not os.path.exists(ruta):
+        log("Descargando modelo de", clave)
+        urllib.request.urlretrieve(url, ruta)
+    return ruta
+
+
+def ya_corriendo():
+    if not os.path.exists(ARCHIVO_PID):
+        return False
+    try:
+        pid = int(open(ARCHIVO_PID).read().strip())
+    except ValueError:
+        return False
+    h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    codigo = ctypes.c_ulong()
+    ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(codigo))
+    ctypes.windll.kernel32.CloseHandle(h)
+    return codigo.value == 259  # STILL_ACTIVE
+
+
+def main():
+    if ya_corriendo():
+        log("El asistente ya está corriendo.")
+        return
+    with open(ARCHIVO_PID, "w") as f:
+        f.write(str(os.getpid()))
+
+    vision, base = mp.tasks.vision, mp.tasks.BaseOptions
+    modo = vision.RunningMode.VIDEO
+    detector_manos = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+        base_options=base(model_asset_path=ruta_modelo("mano")), running_mode=modo, num_hands=2,
         min_hand_detection_confidence=0.6, min_hand_presence_confidence=0.6,
         min_tracking_confidence=0.5))
-
-    cara = None
+    detector_cara = None
     if USAR_CARA:
-        cara = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=base(model_asset_path=ruta_modelo("cara")),
-            running_mode=modo, num_faces=1, output_face_blendshapes=True))
+        detector_cara = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+            base_options=base(model_asset_path=ruta_modelo("cara")), running_mode=modo,
+            num_faces=1, output_face_blendshapes=True))
 
-    cam = cv2.VideoCapture(CAMARA, cv2.CAP_DSHOW)
-    if not cam.isOpened():
-        print("No se pudo abrir la cámara. Revisa que no la esté usando Teams u otra app.")
-        sys.exit(1)
-
-    activo, cara_activa = True, USAR_CARA
-    disp_mano, disp_cara = Disparador(TIEMPO_SOSTENER), Disparador(TIEMPO_SOSTENER_CARA)
-    ultimo_disparo, mensaje, mensaje_hasta = 0.0, "", 0.0
-    inicio = time.time()
-
-    while True:
-        ok, frame = cam.read()
-        if not ok:
+    cam = None
+    for _ in range(30):  # al iniciar sesión la cámara puede tardar en estar lista
+        cam = cv2.VideoCapture(CAMARA, cv2.CAP_DSHOW)
+        if cam.isOpened():
             break
-        frame = cv2.flip(frame, 1)
-        imagen = mp.Image(image_format=mp.ImageFormat.SRGB,
-                          data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        ts = int((time.time() - inicio) * 1000)
-        h, w = frame.shape[:2]
+        time.sleep(2)
+    if not cam or not cam.isOpened():
+        log("No se pudo abrir la cámara.")
+        return
 
-        res_m = manos.detect_for_video(imagen, ts)
-        gesto_mano = clasificar_manos(res_m.hand_landmarks)
-        for lm in res_m.hand_landmarks:
-            for pto in lm:
-                cv2.circle(frame, (int(pto.x * w), int(pto.y * h)), 3, (0, 255, 0), -1)
+    asis = Asistente()
+    asis.decir("Asistente de gestos ACTIVO", 3)
+    cara_activa, inicio = USAR_CARA, time.time()
+    log("Iniciado", "(segundo plano)" if FONDO else "")
 
-        gesto_cara = None
-        if cara and cara_activa:
-            res_c = cara.detect_for_video(imagen, ts)
-            if res_c.face_blendshapes:
-                gesto_cara = clasificar_cara(res_c.face_blendshapes[0])
-
-        ahora = time.time()
-        for gesto, disp in ((gesto_mano, disp_mano), (gesto_cara, disp_cara)):
-            if not disp.listo(gesto, ahora):
+    try:
+        while True:
+            ok, frame = cam.read()
+            if not ok:
+                time.sleep(0.5)
                 continue
-            if ahora - ultimo_disparo < ESPERA_ENTRE_ACCIONES:
-                continue
-            if gesto == "PAUSA":
-                activo = not activo
-                mensaje = "ACTIVO" if activo else "EN PAUSA"
-            elif activo and gesto in ACCIONES:
-                nombre, accion = ACCIONES[gesto]
-                accion()
-                mensaje = nombre
-                print(time.strftime("%H:%M:%S"), "->", nombre)
-            ultimo_disparo, mensaje_hasta = ahora, ahora + 1.5
+            frame = cv2.flip(frame, 1)
+            img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            ts = int((time.time() - inicio) * 1000)
 
-        estado = "ACTIVO" if activo else "EN PAUSA (pulgar + menique para activar)"
-        cv2.putText(frame, estado, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
-                    (0, 200, 0) if activo else (0, 0, 255), 2)
-        cv2.putText(frame, f"Mano: {gesto_mano or '-'}   Cara: {gesto_cara or '-'}"
-                    + ("" if cara_activa else " (apagada)"),
-                    (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-        if ahora < mensaje_hasta:
-            cv2.putText(frame, mensaje, (10, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
-        cv2.imshow("Asistente de gestos  (Q salir, P pausa, C cara)", frame)
+            manos = detector_manos.detect_for_video(img, ts).hand_landmarks
+            cara_g = None
+            if detector_cara and cara_activa and asis.modo is None:
+                r = detector_cara.detect_for_video(img, ts)
+                if r.face_blendshapes:
+                    cara_g = gesto_cara(r.face_blendshapes[0])
 
-        tecla = cv2.waitKey(1) & 0xFF
-        if tecla == ord("q"):
-            break
-        if tecla == ord("p"):
-            activo = not activo
-        if tecla == ord("c") and cara:
-            cara_activa = not cara_activa
+            g = asis.procesar(manos, cara_g, time.time())
+            asis.aviso.dibujar()
 
-    cam.release()
-    cv2.destroyAllWindows()
-    manos.close()
-    if cara:
-        cara.close()
+            if not FONDO:
+                h, w = frame.shape[:2]
+                for lm in manos:
+                    for p in lm:
+                        cv2.circle(frame, (int(p.x * w), int(p.y * h)), 3, (0, 255, 0), -1)
+                estado = ("ACTIVO" if asis.activo else "EN PAUSA") + (f"  modo: {asis.modo}" if asis.modo else "")
+                cv2.putText(frame, estado, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                            (0, 200, 0) if asis.activo else (0, 0, 255), 2)
+                cv2.putText(frame, f"Mano: {g or '-'}  Cara: {cara_g or '-'}", (10, 60),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                cv2.imshow("Asistente de gestos (Q salir, P pausa, C cara)", frame)
+
+            tecla = cv2.waitKey(1) & 0xFF
+            if tecla == ord("q"):
+                break
+            if tecla == ord("p"):
+                asis.activo = not asis.activo
+            if tecla == ord("c"):
+                cara_activa = not cara_activa
+    finally:
+        cam.release()
+        cv2.destroyAllWindows()
+        detector_manos.close()
+        if detector_cara:
+            detector_cara.close()
+        if os.path.exists(ARCHIVO_PID):
+            os.remove(ARCHIVO_PID)
+        log("Detenido")
 
 
 if __name__ == "__main__":
